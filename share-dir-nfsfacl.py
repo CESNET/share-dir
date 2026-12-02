@@ -77,6 +77,60 @@ def run_ssh(host: str, remote_cmd: str) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, text=True, capture_output=True)
 
 
+class RemoteCommandError(RuntimeError):
+    """An expected failure to execute a remote ACL operation."""
+
+    def __init__(self, message: str, returncode: int = 1):
+        super().__init__(message)
+        self.returncode = returncode if returncode > 0 else 1
+
+
+def checked_ssh(
+    host: str, remote_cmd: str, *, phase: str, local_target: str,
+    subject: Optional[str] = None, modifying: bool = False,
+    best_effort: bool = False,
+) -> Optional[subprocess.CompletedProcess]:
+    """Run SSH with consistent diagnostics; only undo uses best-effort mode."""
+    details = [
+        f"Failed to {phase}.", f"Server: {host}",
+        f"Local target: {local_target}",
+    ]
+    if subject:
+        details.append(f"Subject: {subject}")
+    details.append(f"Remote command: {remote_cmd}")
+    returncode = 1
+    cause = None
+    try:
+        result = run_ssh(host, remote_cmd)
+    except OSError as exc:
+        cause = exc
+        details.append(f"Could not start SSH: {exc}")
+    else:
+        if result.returncode == 0:
+            return result
+        returncode = result.returncode
+        if returncode < 0:
+            details.append(f"SSH terminated by signal: {-returncode}")
+        else:
+            details.append(f"Exit status: {returncode}")
+        for label, output in (("stderr", result.stderr), ("stdout", result.stdout)):
+            if output and output.strip():
+                details.append(f"{label}:\n{output.rstrip()}")
+        if not (result.stderr or "").strip() and not (result.stdout or "").strip():
+            details.append("The command returned no stdout or stderr.")
+    if modifying:
+        details.append("ACL changes may have been partially applied.")
+    error = RemoteCommandError("\n".join(details), returncode)
+    if best_effort:
+        try:
+            raise error from cause
+        except RemoteCommandError:
+            log.warning("%s\nContinuing undo (best-effort).", error,
+                        exc_info=log.isEnabledFor(logging.DEBUG))
+        return None
+    raise error from cause
+
+
 def parse_proc_mounts() -> List[NfsMount]:
     """
     Parse /proc/mounts and return NFS/NFS4 mounts.
@@ -173,7 +227,8 @@ def handle_show(args, server: str, remote_path: str) -> int:
     
     show_command =  " ".join(show_command_base) + f" {shlex.quote(remote_path)}"
 
-    r = run_ssh(server, show_command)
+    r = checked_ssh(server, show_command, phase="read ACLs",
+                    local_target=getattr(args, "path", remote_path))
     if r.stdout:
         if args.raw:
             sys.stdout.write(r.stdout)
@@ -333,6 +388,7 @@ def apply_traverse_x(
     subject_type: str,
     subject: str,
     dry_run: bool,
+    local_target: Optional[str] = None,
 ) -> None:
     """Ensure subject can traverse parent directories from `stop_root` down to `remote_target`.
 
@@ -382,9 +438,9 @@ def apply_traverse_x(
         log.info(f"[dry-run] ssh {server} {remote_cmd}")
         return
 
-    r = run_ssh(server, remote_cmd)
-    if r.returncode != 0:
-        raise RuntimeError(r.stderr.strip())
+    checked_ssh(server, remote_cmd, phase="grant traversal through parent directories",
+                local_target=local_target or remote_target,
+                subject=f"{subject_type}:{subject}", modifying=True)
 
 
 def remove_parent_acl_entry(
@@ -394,6 +450,7 @@ def remove_parent_acl_entry(
     subject_type: str,
     subject: str,
     dry_run: bool,
+    local_target: Optional[str] = None,
 ) -> None:
     """Remove the subject ACL entry from parent directories up to `stop_root`.
 
@@ -433,10 +490,9 @@ def remove_parent_acl_entry(
         log.info(f"[dry-run] ssh {server} {remote_cmd}")
         return
 
-    r = run_ssh(server, remote_cmd)
-    if r.returncode != 0:
-        # Best-effort: missing entries are okay.
-        log.warning("parent ACL cleanup failed (ignored): %s", r.stderr.strip())
+    checked_ssh(server, remote_cmd, phase="remove parent ACL entries",
+                local_target=local_target or remote_target,
+                subject=f"{subject_type}:{subject}", modifying=True, best_effort=True)
 
 
 def _allowed_roots_paths() -> List[Path]:
@@ -657,6 +713,7 @@ def handle_read_readwrite(args, mount: NfsMount) -> int:
         subject_type,
         subject,
         args.dry_run,
+        local_target=args.path,
     )
 
     # Pre-check PATH locally so remote side can be a pure setfacl invocation (no shell syntax).
@@ -681,11 +738,12 @@ def handle_read_readwrite(args, mount: NfsMount) -> int:
             log.info(f"[dry-run] ssh {mount.server} {remote_cmd}")
             continue
 
-        r = run_ssh(mount.server, remote_cmd)
+        phase = "set default ACLs" if " -m d:" in remote_cmd else "set access ACLs"
+        r = checked_ssh(mount.server, remote_cmd, phase=phase,
+                        local_target=args.path, subject=f"{subject_type}:{subject}",
+                        modifying=True)
         sys.stdout.write(r.stdout)
         sys.stderr.write(r.stderr)
-        if r.returncode != 0:
-            return r.returncode
 
     log_action({
         "ts": dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -730,11 +788,14 @@ def handle_undo(args, mount: NfsMount) -> int:
             log.info(f"[dry-run] ssh {mount.server} {remote_cmd}")
             continue
 
-        r = run_ssh(mount.server, remote_cmd)
+        phase = "remove default ACLs" if " -x d:" in remote_cmd else "remove access ACLs"
+        r = checked_ssh(mount.server, remote_cmd, phase=phase,
+                        local_target=args.path, subject=f"{subject_type}:{subject}",
+                        modifying=True, best_effort=True)
+        if r is None:
+            continue
         sys.stdout.write(r.stdout)
         sys.stderr.write(r.stderr)
-        if r.returncode != 0:
-            log.warning("undo command failed (ignored): %s", r.stderr.strip())
 
     if args.parent:
         local_allowed_root = find_allowed_root_for_path(Path(args.path))
@@ -749,6 +810,7 @@ def handle_undo(args, mount: NfsMount) -> int:
             subject_type,
             subject,
             args.dry_run,
+            local_target=args.path,
         )
 
     log_action({
@@ -839,7 +901,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main() -> int:
+def _main() -> int:
     ap = build_arg_parser()
     args = ap.parse_args()
 
@@ -878,6 +940,14 @@ def main() -> int:
         return handle_undo(args, mount)
 
     return 1
+
+
+def main() -> int:
+    try:
+        return _main()
+    except RemoteCommandError as exc:
+        log.error("%s", exc, exc_info=log.isEnabledFor(logging.DEBUG))
+        return exc.returncode
 
 
 if __name__ == "__main__":

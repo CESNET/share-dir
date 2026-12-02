@@ -282,7 +282,99 @@ default:user:bob:rwx
         self.assertEqual(stdout.getvalue(), self.SAMPLE)
 
 
+class RemoteFailureTests(unittest.TestCase):
+    def checked(self, **kwargs):
+        return tool.checked_ssh(
+            "nfs.example", "setfacl -m u:bob:rwX /srv/share",
+            phase="set access ACLs", local_target="/home/alice/share",
+            subject="user:bob", modifying=True, **kwargs,
+        )
+
+    def test_failure_retains_status_context_and_both_output_streams(self):
+        for stdout, stderr in (("", ""), ("out", ""), ("", "err"), ("out", "err")):
+            with self.subTest(stdout=stdout, stderr=stderr), mock.patch.object(
+                tool, "run_ssh", return_value=subprocess.CompletedProcess([], 255, stdout, stderr)
+            ):
+                with self.assertRaises(tool.RemoteCommandError) as caught:
+                    self.checked()
+                message = str(caught.exception)
+                self.assertEqual(caught.exception.returncode, 255)
+                for expected in ("set access ACLs", "nfs.example", "/home/alice/share",
+                                 "user:bob", "setfacl -m", "Exit status: 255", "partially applied"):
+                    self.assertIn(expected, message)
+                if stdout:
+                    self.assertIn("stdout:\nout", message)
+                if stderr:
+                    self.assertIn("stderr:\nerr", message)
+                if not stdout and not stderr:
+                    self.assertIn("no stdout or stderr", message)
+
+    def test_signal_and_launch_failure_use_status_one(self):
+        for result in (subprocess.CompletedProcess([], -15, "", ""), FileNotFoundError("ssh missing")):
+            kwargs = {"side_effect": result} if isinstance(result, Exception) else {"return_value": result}
+            with self.subTest(result=result), mock.patch.object(tool, "run_ssh", **kwargs):
+                with self.assertRaises(tool.RemoteCommandError) as caught:
+                    self.checked()
+                self.assertEqual(caught.exception.returncode, 1)
+                self.assertIn("signal: 15" if not isinstance(result, Exception) else "Could not start SSH",
+                              str(caught.exception))
+
+    def test_main_reports_expected_errors_with_traceback_only_in_debug(self):
+        for level in (tool.logging.INFO, tool.logging.DEBUG):
+            with self.subTest(level=level), mock.patch.object(
+                tool, "_main", side_effect=tool.RemoteCommandError("diagnostic", 255)
+            ), self.assertLogs(tool.log, level=level) as logs:
+                self.assertEqual(tool.main(), 255)
+            self.assertEqual(bool(logs.records[0].exc_info), level == tool.logging.DEBUG)
+
+    def test_unexpected_error_is_not_hidden(self):
+        with mock.patch.object(tool, "_main", side_effect=ValueError("bug")):
+            with self.assertRaises(ValueError):
+                tool.main()
+
+
 class CliTests(HomeDirectoryTestCase):
+    def test_remote_failure_stops_grants_but_undo_continues(self):
+        share = self.test_root / "share"
+        share.mkdir()
+        mount = tool.NfsMount(str(self.test_root), "nfs.example", "/srv/test")
+        for action, failed_call, expected_calls, expected_phase in (
+            ("readwrite", 0, 1, "parent directories"),
+            ("readwrite", 1, 2, "set access ACLs"),
+            ("readwrite", 2, 3, "set default ACLs"),
+            ("undo", 0, 3, "remove access ACLs"),
+            ("undo", 1, 3, "remove default ACLs"),
+            ("undo", 2, 3, "remove parent ACL entries"),
+        ):
+            results = [subprocess.CompletedProcess([], 0, "", "") for _ in range(3)]
+            results[failed_call] = subprocess.CompletedProcess([], 7, "", "")
+            argv = [str(SCRIPT), action, str(share), "bob"]
+            if action == "undo":
+                argv.append("--parent")
+            with self.subTest(action=action, failed_call=failed_call), mock.patch.object(
+                sys, "argv", argv
+            ), mock.patch.object(tool, "SHARE_DIR_ALLOWED_ROOTS", str(self.test_root)), mock.patch.object(
+                tool, "parse_proc_mounts", return_value=[mount]
+            ), mock.patch.object(tool, "resolve_subject", return_value=("user", "bob")), mock.patch.object(
+                tool, "run_ssh", side_effect=results
+            ) as ssh, mock.patch.object(tool, "log_action") as audit, self.assertLogs(tool.log) as logs:
+                self.assertEqual(tool.main(), 0 if action == "undo" else 7)
+            self.assertEqual(ssh.call_count, expected_calls)
+            self.assertIn(expected_phase, "\n".join(logs.output))
+            self.assertEqual(audit.call_count, 1 if action == "undo" else 0)
+
+    def test_show_failure_reports_raw_streams_without_formatting(self):
+        args = types.SimpleNamespace(path="/home/alice/share", recurse=False, raw=False)
+        with mock.patch.object(tool, "run_ssh", return_value=subprocess.CompletedProcess(
+            [], 1, "partial output", "denied"
+        )), mock.patch.object(tool, "format_show_output") as formatter:
+            with self.assertRaises(tool.RemoteCommandError) as caught:
+                tool.handle_show(args, "nfs.example", "/srv/share")
+        formatter.assert_not_called()
+        self.assertIn("stdout:\npartial output", str(caught.exception))
+        self.assertIn("stderr:\ndenied", str(caught.exception))
+        self.assertNotIn("partially applied", str(caught.exception))
+
     def test_help_runs_as_a_real_subprocess(self) -> None:
         result = subprocess.run(
             [sys.executable, str(SCRIPT), "--help"],

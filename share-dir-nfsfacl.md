@@ -190,6 +190,28 @@ share-dir-nfsfacl.py readwrite -n -r /home/alice/share bob
 Enable debug logging with `-v / --verbose`.
 
 This includes helper command and SSH command details.
+Expected remote-operation failures also include a Python traceback with `-v`.
+Without `-v`, they are reported as contextual error messages without a traceback.
+
+## Remote command failures
+
+Failures report the operation phase (parent traversal, access ACLs, default ACLs,
+ACL inspection, or ACL removal), server, local target, remote command including
+all paths in the batch, and exit status or terminating signal. Modifying
+operations also identify the user or group receiving the ACL change.
+
+Nonempty `stderr` and `stdout` are shown separately. If both are empty, the
+message explicitly states that no diagnostic output was returned; the script
+does not guess the cause. Failure to start SSH is reported with the same context.
+An individual failing path is identified only when the remote tool reports it.
+
+`read` and `readwrite` stop at the first failed command. Earlier commands and
+even part of the failed command may already have changed ACLs. Changes are not
+automatically retried or rolled back; inspect the state with `show`.
+
+`undo` remains best-effort: each failure produces a contextual warning and
+processing continues, retaining its existing success exit status despite
+remote-command failures. The audit log format is unchanged.
 
 ---
 
@@ -285,9 +307,14 @@ This is a filesystem-level permission issue, not ownership override by ACL.
 ## Exit codes
 
 * `0` - success
+* `1` - SSH could not be started or was terminated by a signal
 * `2` - path does not exist or is not on NFS
 * `3` - security/configuration error
 * `130` - interrupted by user
+
+For `read`, `readwrite`, and `show`, a positive SSH command failure status is
+returned unchanged (for example `255`). These statuses can overlap the codes
+above; the error message identifies the failed phase and status.
 
 ---
 
