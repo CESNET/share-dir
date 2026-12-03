@@ -217,11 +217,36 @@ remote-command failures. The audit log format is unchanged.
 
 ## Allowed roots and safety model
 
-The tool only operates under explicitly allowed roots configured by:
+By default, the tool allows paths under:
+
+* the current home directory
+* existing `/storage/*/home/<login>` directories owned by the invoking user's UID
+* `/scratch`
+
+The login is obtained from the passwd entry for the invoking UID, not from
+`USER`. Storage homes are discovered once per invocation by inspecting immediate
+entries of `/storage`; no recursive search is performed. Missing homes are
+skipped. Inspection failures are reported in verbose debug output.
+
+All roots and target paths are resolved through symlinks before comparison.
+For example, `/storage/brno12-cerit/home/alice` may resolve to
+`/auto/brno12-cerit/nfs4/home/alice`, while
+`/storage/budejovice1/home/alice` may resolve to `/auto/budejovice1/alice`.
+Both the public `/storage` path and its resolved `/auto` path are accepted.
+Aliases of the same home are deduplicated. Symlinks pointing outside the allowed
+roots do not grant access to their destinations.
+
+Other users' homes and project directories are not automatically allowed.
+To configure additional or different roots, explicitly set:
 
 ```bash
-SHARE_DIR_ALLOWED_ROOTS="$HOME:/storage:/scratch"
+export SHARE_DIR_ALLOWED_ROOTS="$HOME:/storage/budejovice1/home/$USER:/scratch"
 ```
+
+This variable **replaces** all automatic roots; it does not extend them. An
+explicitly empty value allows no paths. Broad roots such as `/storage` do not
+automatically include symlink destinations outside that tree; configure the
+specific home or project roots instead.
 
 Rules:
 
@@ -229,6 +254,13 @@ Rules:
 * target path must be under one of these roots
 * read-only `show` may inspect an allowed root directly
 * modifying actions (`read`, `readwrite`, and `undo`) may only operate below an allowed root
+
+Thus `show` may inspect a storage home itself, but direct modifying operations
+on that home are rejected. Sharing a subdirectory may still add traversal ACLs
+on the home, as before. Parent traversal ACLs and `undo --parent` stop at the
+matched home root (or the matched explicitly configured root), never above it.
+If that root and the target are on different NFS mounts, operations requiring
+parent ACL changes fail with code `3` before changing any ACLs.
 
 If the target path does not exist, the tool exits before detecting the NFS mount or running any SSH/ACL command.
 If a path is outside allowed roots, the tool exits with code `3`.

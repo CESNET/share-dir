@@ -16,6 +16,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import pwd
 import socket
 import shlex
 import subprocess
@@ -23,17 +24,14 @@ import sys
 import syslog
 import logging
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Optional, Tuple, List, Dict, Set
 
 LOG_PATH = Path.home() / ".shared_dirs"
 
-# Allowed roots for sharing (colon paths)
-# Example: "$HOME:/storage:/scratch"
-SHARE_DIR_ALLOWED_ROOTS = os.environ.get(
-    "SHARE_DIR_ALLOWED_ROOTS",
-    f"{Path.home().resolve()}:/storage:/scratch"
-)
+# Explicit colon-separated roots replace automatic home discovery, even when empty.
+SHARE_DIR_ALLOWED_ROOTS = os.environ.get("SHARE_DIR_ALLOWED_ROOTS")
 
 # Unified module logger
 log = logging.getLogger("share-dir-nfsacl")
@@ -495,16 +493,35 @@ def remove_parent_acl_entry(
                 subject=f"{subject_type}:{subject}", modifying=True, best_effort=True)
 
 
+@lru_cache(maxsize=1)
 def _allowed_roots_paths() -> List[Path]:
-    """Parse SHARE_DIR_ALLOWED_ROOTS into resolved Path objects."""
+    """Resolve explicit roots or discover this UID's homes once per invocation."""
     roots: List[Path] = []
-    for raw in SHARE_DIR_ALLOWED_ROOTS.split(":"):
-        raw = raw.strip()
-        if not raw:
-            continue
-        roots.append(Path(raw).expanduser().resolve())
+    if SHARE_DIR_ALLOWED_ROOTS is not None:
+        for raw in SHARE_DIR_ALLOWED_ROOTS.split(":"):
+            raw = raw.strip()
+            if raw:
+                roots.append(Path(raw).expanduser().resolve())
+    else:
+        roots.extend((Path.home().resolve(), Path("/scratch").resolve()))
+        uid = os.getuid()
+        login = pwd.getpwuid(uid).pw_name
+        try:
+            storage_entries = list(Path("/storage").iterdir())
+        except OSError as exc:
+            log.debug("Cannot enumerate /storage: %s", exc)
+            storage_entries = []
+        for storage in storage_entries:
+            candidate = storage / "home" / login
+            try:
+                if candidate.is_dir() and candidate.stat().st_uid == uid:
+                    roots.append(candidate.resolve(strict=True))
+            except (OSError, RuntimeError) as exc:
+                log.debug("Cannot inspect storage home %s: %s", candidate, exc)
+    roots = list(set(roots))
     # Prefer the longest match
-    roots.sort(key=lambda p: len(str(p)), reverse=True)
+    roots.sort(key=lambda p: (-len(p.parts), str(p)))
+    log.debug("Resolved allowed roots: %s", ":".join(map(str, roots)))
     return roots
 
 
@@ -670,7 +687,7 @@ def is_path_allowed(path: Path, allow_root: bool = False) -> bool:
     This lets read-only actions inspect a root while keeping mutating actions below it.
     """
     p = path.resolve()
-    log.debug(f"checking is_path_allowed: {p} in {SHARE_DIR_ALLOWED_ROOTS}")
+    log.debug("Checking allowed path: %s", p)
     root = find_allowed_root_for_path(p)
     if root is None:
         return False
@@ -921,7 +938,8 @@ def _main() -> int:
 
     allow_root = args.action == "show"
     if not is_path_allowed(p, allow_root=allow_root):
-        log.error(f"Path '{p}' is not allowed. Allowed roots: {SHARE_DIR_ALLOWED_ROOTS}")
+        log.error("Path '%s' is not allowed. Allowed roots: %s", p,
+                  ":".join(map(str, _allowed_roots_paths())) or "(none)")
         return 3
 
     mounts = parse_proc_mounts()
@@ -929,6 +947,13 @@ def _main() -> int:
     if not mount:
         log.error("ERROR: PATH is not on an NFS mount")
         return 2
+
+    if args.action in ("read", "readwrite") or (args.action == "undo" and args.parent):
+        root = find_allowed_root_for_path(p)
+        if find_nfs_mount_for_path(str(root), mounts) != mount:
+            log.error("Allowed root '%s' and target '%s' are on different NFS mounts; "
+                      "cannot safely modify parent ACLs", root, p)
+            return 3
 
     if args.action == "show":
         return handle_show(args, mount.server, local_to_remote_path(args.path, mount))

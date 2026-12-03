@@ -56,6 +56,8 @@ class HomeDirectoryTestCase(unittest.TestCase):
         cls.cache_root = cache_root.resolve()
 
     def setUp(self) -> None:
+        tool._allowed_roots_paths.cache_clear()
+        self.addCleanup(tool._allowed_roots_paths.cache_clear)
         self.test_root = Path(
             tempfile.mkdtemp(prefix="case-", dir=self.cache_root)
         ).resolve()
@@ -107,6 +109,126 @@ class PathMappingTests(HomeDirectoryTestCase):
         self.addCleanup(setattr, tool, "SHARE_DIR_ALLOWED_ROOTS", old_roots)
 
         self.assertEqual(tool.find_allowed_root_for_path(inner / "x"), inner.resolve())
+
+
+class StorageHomeTests(HomeDirectoryTestCase):
+    def setUp(self):
+        super().setUp()
+        self.login = "alice"
+        self.storage = self.test_root / "storage"
+        self.storage.mkdir()
+        self.primary = self.test_root / "auto/plzen1/home/alice"
+        self.brno = self.test_root / "auto/brno12-cerit/nfs4/home/alice"
+        self.budejovice = self.test_root / "auto/budejovice1/alice"
+        for home in (self.primary, self.brno, self.budejovice):
+            (home / "share").mkdir(parents=True)
+        (self.storage / "plzen1").symlink_to(self.primary.parent.parent)
+        (self.storage / "brno12-cerit").symlink_to(self.brno.parent.parent)
+        (self.storage / "brno3-cerit").symlink_to(self.brno.parent.parent)
+        (self.storage / "budejovice1").mkdir()
+        (self.storage / "budejovice1/home").symlink_to(self.budejovice.parent)
+        (self.storage / "missing").mkdir()
+        original_iterdir = Path.iterdir
+
+        def iterdir(path):
+            return original_iterdir(self.storage if path == Path("/storage") else path)
+
+        for patch in (
+            mock.patch.object(tool, "SHARE_DIR_ALLOWED_ROOTS", None),
+            mock.patch.object(Path, "home", return_value=self.primary),
+            mock.patch.object(Path, "iterdir", iterdir),
+            mock.patch.object(tool.pwd, "getpwuid", return_value=types.SimpleNamespace(pw_name=self.login)),
+            mock.patch.dict(os.environ, {"USER": "someone-else"}),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_discovers_resolved_owned_homes_and_deduplicates_aliases(self):
+        roots = tool._allowed_roots_paths()
+        self.assertEqual(set(roots), {self.primary, self.brno, self.budejovice, Path("/scratch").resolve()})
+        self.assertEqual(len(roots), 4)
+        for name, home in (("plzen1", self.primary), ("brno12-cerit", self.brno),
+                           ("budejovice1", self.budejovice)):
+            with self.subTest(storage=name):
+                self.assertTrue(tool.is_path_allowed(self.storage / name / "home/alice/share"))
+                self.assertTrue(tool.is_path_allowed(home / "share"))
+                self.assertFalse(tool.is_path_allowed(home))
+                self.assertTrue(tool.is_path_allowed(home, allow_root=True))
+
+    def test_other_homes_projects_and_escape_symlinks_are_rejected(self):
+        outside = self.brno.parent / "alice-other"
+        outside.mkdir()
+        link = self.brno / "escape"
+        link.symlink_to(outside)
+        for path in (outside, self.brno.parent / "bob", self.test_root / "auto/brno12-cerit/projects", link):
+            self.assertFalse(tool.is_path_allowed(path))
+
+    def test_homes_owned_by_another_uid_are_not_discovered(self):
+        with mock.patch.object(tool.os, "getuid", return_value=os.getuid() + 1):
+            roots = tool._allowed_roots_paths()
+        self.assertNotIn(self.brno, roots)
+        self.assertNotIn(self.budejovice, roots)
+
+    def test_explicit_and_empty_configuration_replace_discovery(self):
+        for config, expected in ((str(self.brno), [self.brno]), ("", [])):
+            tool._allowed_roots_paths.cache_clear()
+            with mock.patch.object(tool, "SHARE_DIR_ALLOWED_ROOTS", config), mock.patch.object(
+                tool.pwd, "getpwuid"
+            ) as passwd:
+                self.assertEqual(tool._allowed_roots_paths(), expected)
+                passwd.assert_not_called()
+
+    def test_cli_root_policy_and_mount_boundary(self):
+        root_mount = tool.NfsMount(str(self.brno.parent), "nfs.example", "/home")
+        child_mount = tool.NfsMount(str(self.brno / "share"), "nested.example", "/nested")
+        for action in ("show", "read", "readwrite", "undo"):
+            argv = [str(SCRIPT), action, str(self.brno)]
+            if action != "show":
+                argv.append("bob")
+            with self.subTest(action=action), mock.patch.object(sys, "argv", argv), mock.patch.object(
+                tool, "parse_proc_mounts", return_value=[root_mount]
+            ), mock.patch.object(tool, "handle_show", return_value=0), mock.patch.object(tool, "run_ssh") as ssh:
+                self.assertEqual(tool.main(), 0 if action == "show" else 3)
+                ssh.assert_not_called()
+        for action in ("read", "readwrite", "undo"):
+            argv = [str(SCRIPT), action, str(self.brno / "share"), "bob"]
+            if action == "undo":
+                argv.append("--parent")
+            with self.subTest(action=action), mock.patch.object(sys, "argv", argv), mock.patch.object(
+                tool, "parse_proc_mounts", return_value=[child_mount, root_mount]
+            ), mock.patch.object(tool, "run_ssh") as ssh, mock.patch.object(tool, "log_action") as audit:
+                self.assertEqual(tool.main(), 3)
+                ssh.assert_not_called()
+                audit.assert_not_called()
+
+    def test_storage_operations_stop_parent_acls_at_home_and_preserve_dry_run(self):
+        for home, mountpoint, export, remote_home in (
+            (self.brno, self.brno.parent.parent, "/nfs4", "/nfs4/home/alice"),
+            (self.budejovice, self.budejovice.parent, "/home", "/home/alice"),
+        ):
+            mount = tool.NfsMount(str(mountpoint), "nfs.example", export)
+            for action in ("readwrite", "undo"):
+                for dry_run in (False, True):
+                    argv = [str(SCRIPT), action, str(home / "share"), "bob"]
+                    if action == "undo":
+                        argv.append("--parent")
+                    if dry_run:
+                        argv.append("-n")
+                    with self.subTest(home=home, action=action, dry_run=dry_run), mock.patch.object(
+                        sys, "argv", argv
+                    ), mock.patch.object(tool, "parse_proc_mounts", return_value=[mount]), mock.patch.object(
+                        tool, "resolve_subject", return_value=("user", "bob")
+                    ), mock.patch.object(tool, "log_action"), mock.patch.object(
+                        tool, "run_ssh", return_value=subprocess.CompletedProcess([], 0, "", "")
+                    ) as ssh:
+                        self.assertEqual(tool.main(), 0)
+                    if dry_run:
+                        ssh.assert_not_called()
+                    else:
+                        self.assertEqual(ssh.call_count, 3)
+                        parent_call = ssh.call_args_list[0 if action == "readwrite" else -1]
+                        operation = "-m u:bob:--x" if action == "readwrite" else "-x u:bob"
+                        self.assertEqual(parent_call.args, ("nfs.example", f"setfacl {operation} {remote_home}"))
 
 
 class SubjectResolutionTests(unittest.TestCase):
