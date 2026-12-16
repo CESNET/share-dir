@@ -636,7 +636,7 @@ def build_setfacl_commands(
     stype = "u" if subject_type == "user" else "g"
 
     cmds: List[str] = []
-    recursive_flag = " -R" if recurse else ""
+    recursive_flag = ""
 
     base = f"setfacl{recursive_flag} -m {stype}:{shlex.quote(subject)}:{perms}"
     for ch in _chunk_by_argv_limit(remote_targets, base_len=len(base)):
@@ -665,7 +665,7 @@ def build_remove_acl_commands(
     stype = "u" if subject_type == "user" else "g"
 
     cmds: List[str] = []
-    recursive_flag = " -R" if recurse else ""
+    recursive_flag = ""
 
     base = f"setfacl{recursive_flag} -x {stype}:{shlex.quote(subject)}"
     for ch in _chunk_by_argv_limit(remote_targets, base_len=len(base)):
@@ -734,7 +734,7 @@ def handle_read_readwrite(args, mount: NfsMount) -> int:
     )
 
     # Pre-check PATH locally so remote side can be a pure setfacl invocation (no shell syntax).
-    local_targets, local_dir_targets = collect_local_targets(Path(args.path), False)
+    local_targets, local_dir_targets = collect_local_targets(Path(args.path), bool(args.recurse))
 
     # Map local targets to remote filesystem paths
     remote_targets = [shlex.quote(local_to_remote_path(str(p), mount)) for p in local_targets]
@@ -788,7 +788,7 @@ def handle_undo(args, mount: NfsMount) -> int:
     subject_type, subject = resolve_subject(args.subject)
     remote_path = local_to_remote_path(args.path, mount)
 
-    local_targets, local_dir_targets = collect_local_targets(Path(args.path), False)
+    local_targets, local_dir_targets = collect_local_targets(Path(args.path), bool(args.recurse))
     remote_targets = [shlex.quote(local_to_remote_path(str(p), mount)) for p in local_targets]
     remote_dir_targets = [shlex.quote(local_to_remote_path(str(p), mount)) for p in local_dir_targets]
 
